@@ -1,0 +1,11 @@
+# Python 3.11.15. Isaac Lab v2.3.2 source and its rl_games fork are supplied by ../bench/.envs/sim
+torch==2.7.0+cu128
+isaacsim==5.1.0.0
+numpy==1.26.4
+scipy==1.15.3
+trimesh==4.5.1
+gymnasium==1.2.1
+matplotlib==3.10.3
+opencv-python-headless==4.11.0.86
+imageio-ffmpeg==0.6.0
+PyYAML==6.0.2

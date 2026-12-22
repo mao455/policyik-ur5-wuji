@@ -2,7 +2,7 @@ import argparse,time
 start=time.monotonic()
 from isaaclab.app import AppLauncher
 p=argparse.ArgumentParser()
-p.add_argument('mode',choices=['check','baseline','train','val','test','infer','probe'])
+p.add_argument('mode',choices=['check','baseline','train','val','test','infer','probe','verify'])
 p.add_argument('--n',type=int,default=128)
 p.add_argument('--to',type=int,default=500)
 p.add_argument('--resume')
