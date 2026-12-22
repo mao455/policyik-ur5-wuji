@@ -1,255 +1,126 @@
-# Copyright 2025 Enactic, Inc.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-#
-# Modified by the PolicyIK authors: registers the PolicyIK tasks instead of the openarm tasks.
-
-"""Script to train RL agent with RL-Games."""
-
-"""Launch Isaac Sim Simulator first."""
-
-import argparse
-import sys
-from distutils.util import strtobool
-
-from isaaclab.app import AppLauncher
-
-# add argparse arguments
-parser = argparse.ArgumentParser(description="Train an RL agent with RL-Games.")
-parser.add_argument("--video", action="store_true", default=False, help="Record videos during training.")
-parser.add_argument("--video_length", type=int, default=200, help="Length of the recorded video (in steps).")
-parser.add_argument("--video_interval", type=int, default=2000, help="Interval between video recordings (in steps).")
-parser.add_argument("--num_envs", type=int, default=None, help="Number of environments to simulate.")
-parser.add_argument("--task", type=str, default=None, help="Name of the task.")
-parser.add_argument(
-    "--agent", type=str, default="rl_games_cfg_entry_point", help="Name of the RL agent configuration entry point."
-)
-parser.add_argument("--seed", type=int, default=None, help="Seed used for the environment")
-parser.add_argument(
-    "--distributed", action="store_true", default=False, help="Run training with multiple GPUs or nodes."
-)
-parser.add_argument("--checkpoint", type=str, default=None, help="Path to model checkpoint.")
-parser.add_argument("--sigma", type=str, default=None, help="The policy's initial standard deviation.")
-parser.add_argument("--max_iterations", type=int, default=None, help="RL Policy training iterations.")
-parser.add_argument("--wandb-project-name", type=str, default=None, help="the wandb's project name")
-parser.add_argument("--wandb-entity", type=str, default=None, help="the entity (team) of wandb's project")
-parser.add_argument("--wandb-name", type=str, default=None, help="the name of wandb's run")
-parser.add_argument(
-    "--track",
-    type=lambda x: bool(strtobool(x)),
-    default=False,
-    nargs="?",
-    const=True,
-    help="if toggled, this experiment will be tracked with Weights and Biases",
-)
-parser.add_argument("--export_io_descriptors", action="store_true", default=False, help="Export IO descriptors.")
-# append AppLauncher cli args
-AppLauncher.add_app_launcher_args(parser)
-# parse the arguments
-args_cli, hydra_args = parser.parse_known_args()
-# always enable cameras to record video
-if args_cli.video:
-    args_cli.enable_cameras = True
-
-# clear out sys.argv for Hydra
-sys.argv = [sys.argv[0]] + hydra_args
-
-# launch omniverse app
-app_launcher = AppLauncher(args_cli)
-simulation_app = app_launcher.app
-
-"""Rest everything follows."""
-
-import gymnasium as gym
-import math
-import os
-import random
-from datetime import datetime
-
-import omni
-from rl_games.common import env_configurations, vecenv
+"""PolicyIK/Isaac Lab rl_games integration. See the first git revision for upstream."""
+import json,os,time,copy,random,yaml,math,subprocess
+from pathlib import Path
+import torch,numpy as np
+from rl_games.common import env_configurations,vecenv
 from rl_games.common.algo_observer import IsaacAlgoObserver
 from rl_games.torch_runner import Runner
+from isaaclab_rl.rl_games import RlGamesVecEnvWrapper,RlGamesGpuEnv
+from core import SLICES
 
-from isaaclab.envs import (
-    DirectMARLEnv,
-    DirectMARLEnvCfg,
-    DirectRLEnvCfg,
-    ManagerBasedRLEnvCfg,
-    multi_agent_to_single_agent,
-)
-from isaaclab.utils.assets import retrieve_file_path
-from isaaclab.utils.dict import print_dict
-from isaaclab.utils.io import dump_yaml
+P=Path('artifacts')
+def atomic(obj,path):
+    tmp=str(path)+'.tmp'
+    torch.save(obj,tmp)
+    os.replace(tmp,path)
+def export(agent,t,steps):
+    return dict(steps=steps,meta=t.meta,slices=SLICES,model={k:v.detach().cpu() for k,v in agent.model.state_dict().items()})
+def log(data):
+    print("UPDATE",json.dumps(data,allow_nan=False))
+    with open("logs/train.jsonl","a") as f:f.write(json.dumps(data)+'\n')
+def mix(agent,t):
+    ds=agent.dataset
+    orig=ds.update_values_dict
+    # rl_games swap_and_flatten01 yields [actor, time]. Reorder ALL fields including mu/sigma.
+    tags=t.side.repeat_interleave(24)
+    by_side=[torch.where(tags==i)[0] for i in (0,1)]
+    def permute(values):
+        if values is not None:
+            idx=torch.stack([a[torch.randperm(len(a),device=tags.device)] for a in by_side],1).flatten()
+            counts=tags[idx].view(4,-1).sum(1)
+            if not torch.all(counts==ds.minibatch_size//2):raise ValueError(counts)
+            agent.counts=counts
+            def take(v):
+                if isinstance(v,dict):return {k:take(x) for k,x in v.items()}
+                return v[idx] if torch.is_tensor(v) else v
+            values=take(values)
+        orig(values)
+    ds.update_values_dict=permute
 
-from isaaclab_rl.rl_games import MultiObserver, PbtAlgoObserver, RlGamesGpuEnv, RlGamesVecEnvWrapper
-
-import isaaclab_tasks  # noqa: F401
-from isaaclab_tasks.utils.hydra import hydra_task_config
-
-import policyik_sim.tasks  # noqa: F401
-
-
-@hydra_task_config(args_cli.task, args_cli.agent)
-def main(env_cfg: ManagerBasedRLEnvCfg | DirectRLEnvCfg | DirectMARLEnvCfg, agent_cfg: dict):
-    """Train with RL-Games agent."""
-    # override configurations with non-hydra CLI arguments
-    env_cfg.scene.num_envs = args_cli.num_envs if args_cli.num_envs is not None else env_cfg.scene.num_envs
-    env_cfg.sim.device = args_cli.device if args_cli.device is not None else env_cfg.sim.device
-
-    # randomly sample a seed if seed = -1
-    if args_cli.seed == -1:
-        args_cli.seed = random.randint(0, 10000)
-
-    agent_cfg["params"]["seed"] = args_cli.seed if args_cli.seed is not None else agent_cfg["params"]["seed"]
-    agent_cfg["params"]["config"]["max_epochs"] = (
-        args_cli.max_iterations if args_cli.max_iterations is not None else agent_cfg["params"]["config"]["max_epochs"]
-    )
-    if args_cli.checkpoint is not None:
-        resume_path = retrieve_file_path(args_cli.checkpoint)
-        agent_cfg["params"]["load_checkpoint"] = True
-        agent_cfg["params"]["load_path"] = resume_path
-        print(f"[INFO]: Loading model checkpoint from: {agent_cfg['params']['load_path']}")
-    train_sigma = float(args_cli.sigma) if args_cli.sigma is not None else None
-
-    # multi-gpu training config
-    if args_cli.distributed:
-        agent_cfg["params"]["seed"] += app_launcher.global_rank
-        agent_cfg["params"]["config"]["device"] = f"cuda:{app_launcher.local_rank}"
-        agent_cfg["params"]["config"]["device_name"] = f"cuda:{app_launcher.local_rank}"
-        agent_cfg["params"]["config"]["multi_gpu"] = True
-        # update env config device
-        env_cfg.sim.device = f"cuda:{app_launcher.local_rank}"
-
-    # set the environment seed (after multi-gpu config for updated rank from agent seed)
-    # note: certain randomizations occur in the environment initialization so we set the seed here
-    env_cfg.seed = agent_cfg["params"]["seed"]
-
-    # specify directory for logging experiments
-    config_name = agent_cfg["params"]["config"]["name"]
-    log_root_path = os.path.join("logs", "rl_games", config_name)
-    if "pbt" in agent_cfg:
-        if agent_cfg["pbt"]["directory"] == ".":
-            log_root_path = os.path.abspath(log_root_path)
-        else:
-            log_root_path = os.path.join(agent_cfg["pbt"]["directory"], log_root_path)
-
-    print(f"[INFO] Logging experiment in directory: {log_root_path}")
-    # specify directory for logging runs
-    log_dir = agent_cfg["params"]["config"].get("full_experiment_name", datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
-    # set directory into agent config
-    # logging directory path: <train_dir>/<full_experiment_name>
-    agent_cfg["params"]["config"]["train_dir"] = log_root_path
-    agent_cfg["params"]["config"]["full_experiment_name"] = log_dir
-    wandb_project = config_name if args_cli.wandb_project_name is None else args_cli.wandb_project_name
-    experiment_name = log_dir if args_cli.wandb_name is None else args_cli.wandb_name
-
-    # dump the configuration into log-directory
-    dump_yaml(os.path.join(log_root_path, log_dir, "params", "env.yaml"), env_cfg)
-    dump_yaml(os.path.join(log_root_path, log_dir, "params", "agent.yaml"), agent_cfg)
-
-    # read configurations about the agent-training
-    rl_device = agent_cfg["params"]["config"]["device"]
-    clip_obs = agent_cfg["params"]["env"].get("clip_observations", math.inf)
-    clip_actions = agent_cfg["params"]["env"].get("clip_actions", math.inf)
-    obs_groups = agent_cfg["params"]["env"].get("obs_groups")
-    concate_obs_groups = agent_cfg["params"]["env"].get("concate_obs_groups", True)
-
-    # set the IO descriptors export flag if requested
-    if isinstance(env_cfg, ManagerBasedRLEnvCfg):
-        env_cfg.export_io_descriptors = args_cli.export_io_descriptors
-    else:
-        omni.log.warn(
-            "IO descriptors are only supported for manager based RL environments. No IO descriptors will be exported."
-        )
-
-    # set the log directory for the environment (works for all environment types)
-    env_cfg.log_dir = log_dir
-
-    # create isaac environment
-    env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
-
-    # convert to single-agent instance if required by the RL algorithm
-    if isinstance(env.unwrapped, DirectMARLEnv):
-        env = multi_agent_to_single_agent(env)
-
-    # wrap for video recording
-    if args_cli.video:
-        video_kwargs = {
-            "video_folder": os.path.join(log_root_path, log_dir, "videos", "train"),
-            "step_trigger": lambda step: step % args_cli.video_interval == 0,
-            "video_length": args_cli.video_length,
-            "disable_logger": True,
-        }
-        print("[INFO] Recording videos during training.")
-        print_dict(video_kwargs, nesting=4)
-        env = gym.wrappers.RecordVideo(env, **video_kwargs)
-
-    # wrap around environment for rl-games
-    env = RlGamesVecEnvWrapper(env, rl_device, clip_obs, clip_actions, obs_groups, concate_obs_groups)
-
-    # register the environment to rl-games registry
-    # note: in agents configuration: environment name must be "rlgpu"
-    vecenv.register(
-        "IsaacRlgWrapper", lambda config_name, num_actors, **kwargs: RlGamesGpuEnv(config_name, num_actors, **kwargs)
-    )
-    env_configurations.register("rlgpu", {"vecenv_type": "IsaacRlgWrapper", "env_creator": lambda **kwargs: env})
-
-    # set number of actors into agent config
-    agent_cfg["params"]["config"]["num_actors"] = env.unwrapped.num_envs
-    # create runner from rl-games
-
-    if "pbt" in agent_cfg and agent_cfg["pbt"]["enabled"]:
-        observers = MultiObserver([IsaacAlgoObserver(), PbtAlgoObserver(agent_cfg, args_cli)])
-        runner = Runner(observers)
-    else:
-        runner = Runner(IsaacAlgoObserver())
-
-    runner.load(agent_cfg)
-
-    # reset the agent and env
+def dispatch(e,t,args):
+    n=args.n
+    cfg=yaml.safe_load(Path('policyik_sim/tasks/agents/rl_games_ppo_cfg.yaml').read_text())
+    par=cfg['params']
+    par['seed']=1
+    c=par['config']
+    epochs=args.to*4096//n
+    assert args.to<=3500 and epochs*n==args.to*4096
+    c.update(num_actors=n,minibatch_size=n*6,max_epochs=epochs,name='wuji',save_frequency=0,
+             save_best_after=epochs+1,train_dir='logs/rl_games',print_stats=False)
+    if args.mode=='train':Path(f'logs/cfg{args.to}.yaml').write_text(yaml.safe_dump(cfg))
+    env=RlGamesVecEnvWrapper(e,'cuda:0',100.,100.)
+    vecenv.register('IsaacRlgWrapper',lambda config_name,num_actors,**kwargs:RlGamesGpuEnv(config_name,num_actors,**kwargs))
+    env_configurations.register('rlgpu',{'vecenv_type':'IsaacRlgWrapper','env_creator':lambda **kw:env})
+    runner=Runner(IsaacAlgoObserver())
+    runner.load(cfg)
     runner.reset()
-    # train the agent
+    agent=runner.algo_factory.create(runner.algo_name,base_name='run',params=runner.params)
+    if args.mode not in ('train','probe'):
+        from .evaluate import evaluate
+        return evaluate(e,t,agent,args)
+    if args.mode=='probe':
+        e.reset()
+        for _ in range(15):e.step(torch.randn_like(t.z))
+        print("probe free",torch.cuda.mem_get_info())
+        return
+    mix(agent,t)
+    if args.resume:
+        state=torch.load(args.resume,map_location='cuda:0',weights_only=False)
+        agent.set_full_state_weights(state)
+        agent.last_lr=state['lr']
+        e.common_step_counter=state['control_steps']
+        if e.common_step_counter>4500:e.schedule()
+        torch.set_rng_state(state['rng'].cpu())
+        torch.cuda.set_rng_state(state['cuda'].cpu())
+        assert state['n']==n and state['frame']==agent.epoch_num*n*24
+        print('RESTORE',agent.epoch_num,agent.frame,agent.last_lr,e.common_step_counter)
+    assert agent.epoch_num<epochs
+    orig=agent.train_epoch
+    previous=agent.model.a2c_network.mu.weight.detach().clone()
+    torch.cuda.synchronize()
+    start=time.monotonic()
+    timer=None
+    def monitored():
+        nonlocal timer
+        i=agent.epoch_num
+        if i==201:
+            torch.cuda.synchronize()
+            timer=time.monotonic()
+        t.diag.zero_()
+        values=orig()
+        if i==300 and timer is not None:
+            torch.cuda.synchronize()
+            sec=time.monotonic()-timer
+            speed=n*24*100/sec
+            rate=dict(n=n,first=201,last=300,seconds=sec,sps=speed,physics_sps=speed*3,
+                      epoch_sec=sec/100,estimate_seconds={j:98304*j/speed for j in [500,1500,3500,13000]})
+            print('BENCHMARK',rate)
+            Path('logs/benchmark.json').write_text(json.dumps(rate,indent=2))
+        steps=i*n*24
+        assert agent.curr_frames==n*24
+        if i==1 or i%10==0 or i==epochs:
+            w=agent.model.a2c_network.mu.weight.detach()
+            change=(previous-w).abs().max().item()
+            assert change>0 and torch.isfinite(t.diag).all() and torch.isfinite(w).all()
+            previous.copy_(w)
+            metrics=dict(epoch=i,steps=steps,seconds=time.monotonic()-start,left=steps//2,
+                         left_per_batch=agent.counts.tolist(),right_per_batch=(n*6-agent.counts).tolist(),
+                         weight_delta=change,lr=float(agent.last_lr),control=e.common_step_counter,
+                         clip=float(t.diag[:,0].mean()/24),limit_clip=float(t.diag[:,1].mean()/24),
+                         max=t.diag[:,2:].amax(0).tolist(),err=t.pre_reset_error.mean(0).tolist(),err_phase="pre_reset",
+                         ret=float(agent.game_rewards.get_mean()[0]) if agent.game_rewards.current_size else None,
+                         peak_torch=int(torch.cuda.max_memory_reserved()/2**20))
+            log(metrics)
+        if steps%(98304*100)==0 or i==epochs:
+            key=steps//98304
+            state=agent.get_full_state_weights()
+            state.update(frame=steps,control_steps=e.common_step_counter,lr=agent.last_lr,n=n,
+                         rng=torch.get_rng_state(),cuda=torch.cuda.get_rng_state())
+            atomic(state,P/f'ckpt{key}.pth')
+            atomic(export(agent,t,steps),P/f'actor{key}.pt')
+        return values
+    agent.train_epoch=monitored
+    agent.train()
+    torch.cuda.synchronize()
+    print('TRAINING SECONDS',time.monotonic()-start)
 
-    global_rank = int(os.getenv("RANK", "0"))
-    if args_cli.track and global_rank == 0:
-        if args_cli.wandb_entity is None:
-            raise ValueError("Weights and Biases entity must be specified for tracking.")
-        import wandb
-
-        wandb.init(
-            project=wandb_project,
-            entity=args_cli.wandb_entity,
-            name=experiment_name,
-            sync_tensorboard=True,
-            monitor_gym=True,
-            save_code=True,
-        )
-        if not wandb.run.resumed:
-            wandb.config.update({"env_cfg": env_cfg.to_dict()})
-            wandb.config.update({"agent_cfg": agent_cfg})
-
-    if args_cli.checkpoint is not None:
-        runner.run({"train": True, "play": False, "sigma": train_sigma, "checkpoint": resume_path})
-    else:
-        runner.run({"train": True, "play": False, "sigma": train_sigma})
-
-    # close the simulator
-    env.close()
-
-
-if __name__ == "__main__":
-    # run the main function
-    main()
-    # close sim app
-    simulation_app.close()

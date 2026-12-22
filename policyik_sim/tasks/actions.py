@@ -1,75 +1,119 @@
-"""Accumulated joint-reference action with error-dependent action scaling."""
-
-from __future__ import annotations
-
-import math
-
+"""Accumulated reference for the two native arms."""
+import json
+from pathlib import Path
 import torch
-
-from isaaclab.envs.mdp.actions.actions_cfg import JointPositionActionCfg
-from isaaclab.envs.mdp.actions.joint_actions import JointPositionAction
+import numpy as np
+from isaaclab.managers import ActionTerm, ActionTermCfg
 from isaaclab.utils import configclass
-from isaaclab.utils.math import combine_frame_transforms, quat_error_magnitude, quat_mul
+from gravity_compensation import GravityCompensator
+from core import Memory,local,compose,mat,apply,error,SLICES
 
-
-class AccumulatedJointReferenceAction(JointPositionAction):
-    cfg: "AccumulatedJointReferenceActionCfg"
-
-    def __init__(self, cfg: "AccumulatedJointReferenceActionCfg", env) -> None:
-        super().__init__(cfg, env)
-        body_ids, _ = self._asset.find_bodies(cfg.ee_body_name)
-        self._ee_body_idx = int(body_ids[0])
-        self._int_target = self._asset.data.joint_pos[:, self._joint_ids].clone()   # joint reference z
-        self._needs_anchor = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
-
-    def reset(self, env_ids=None) -> None:
-        super().reset(env_ids)
-        # the start configuration may be written after the reset, so the anchor is taken at the first action
-        if env_ids is None:
-            self._needs_anchor[:] = True
+class Arm(ActionTerm,Memory):
+    def __init__(self,cfg,env):
+        ActionTerm.__init__(self,cfg,env)
+        n=env.num_envs
+        self.rows=torch.arange(n,device=env.device)
+        Memory.__init__(self,json.loads(Path('data/robot.json').read_text()),self.rows%2)
+        a=self._asset
+        ids=[[a.joint_names.index(x) for x in names] for names in self.meta['order']]
+        print('right/left indices',ids,SLICES)
+        ids=torch.tensor(ids,device=env.device)
+        self.ids=ids[self.side]
+        self.passive=ids[1-self.side]
+        self.fingers=[i for i,name in enumerate(a.joint_names) if 'finger' in name]
+        assert len(self.fingers)==40
+        def bodies(key):
+            return torch.tensor([a.body_names.index(x) for x in self.meta[key]],device=env.device)[self.side]
+        self.tcp=bodies('tcp')
+        self.base=bodies('base')
+        self.hold=a.data.default_joint_pos.clone()
+        self.target=self.hold.clone()
+        lim=a.data.soft_joint_pos_limits[self.rows[:,None],self.ids]
+        assert torch.allclose(lim,self.limits,atol=.001),lim[:2]
+        self.limits=lim
+        self.meta['limits']=lim[:2].tolist()
+        self.ff=GravityCompensator(a)
+        self.count=0
+        self.fresh=torch.ones(n,dtype=torch.bool,device=env.device)
+        self.shaping=torch.zeros_like(self.best)
+        self.phi=self.best.clone()
+        self.stamp=-1
+        self.goal_world=self.goal.clone()
+        self.q=self.z.clone()
+        self.dq=self.last.clone()
+        self.pose=self.goal.clone()
+        self.noise=env.cfg.training
+        pool=np.load('data/train.npz')
+        self.starts=self.tensor(pool['q'])
+        self.poses=self.tensor(pool['pose'])
+        self.request=None
+        self.diag=torch.zeros(n,11,device=env.device)
+    @property
+    def action_dim(self):return 6
+    @property
+    def raw_actions(self):return self.last
+    @property
+    def processed_actions(self):return self.z
+    def read(self):
+        a=self._asset.data
+        self.q=a.joint_pos.gather(1,self.ids)
+        self.dq=a.joint_vel.gather(1,self.ids)
+        link=a.body_link_pose_w
+        self.root=link[self.rows,self.base]
+        self.pose=local(self.root,link[self.rows,self.tcp])
+    def set_rows(self,idx):
+        side=self.side[idx]
+        if self.request is None:
+            count=len(self.starts)
+            k=torch.randint(count,side.shape,device=self.device)
+            l=(k+torch.randint(1,count,side.shape,device=self.device))%count
+            q,g=self.starts[k,side],self.poses[l,side]
         else:
-            self._needs_anchor[env_ids] = True
-
-    def _gain(self) -> torch.Tensor:
-        """Per-environment gain g(e_p, e_R) in [g_min, 1]."""
-        cmd = self._env.command_manager.get_command(self.cfg.command_name)
-        des_pos_w, _ = combine_frame_transforms(self._asset.data.root_pos_w, self._asset.data.root_quat_w, cmd[:, :3])
-        ee_pos_w = self._asset.data.body_pos_w[:, self._ee_body_idx]
-        d = torch.norm(ee_pos_w - des_pos_w, dim=1)
-        t = ((d - self.cfg.d_lo) / max(self.cfg.d_hi - self.cfg.d_lo, 1e-6)).clamp(0.0, 1.0)
-        gain = self.cfg.g_min + (1.0 - self.cfg.g_min) * t
-        des_quat_w = quat_mul(self._asset.data.root_quat_w, cmd[:, 3:7])
-        e_r = quat_error_magnitude(self._asset.data.body_quat_w[:, self._ee_body_idx], des_quat_w)
-        lo = math.radians(self.cfg.ori_lo_deg)
-        hi = math.radians(self.cfg.ori_hi_deg)
-        t_r = ((e_r - lo) / max(hi - lo, 1e-9)).clamp(0.0, 1.0)
-        return torch.maximum(gain, self.cfg.g_min + (1.0 - self.cfg.g_min) * t_r)
-
-    def process_actions(self, actions: torch.Tensor) -> None:
-        self._raw_actions[:] = actions
-        gain = self._gain().unsqueeze(-1)
-        q_now = self._asset.data.joint_pos[:, self._joint_ids]
-        if bool(self._needs_anchor.any()):
-            m = self._needs_anchor
-            self._int_target = torch.where(m.unsqueeze(-1), q_now, self._int_target)
-            self._needs_anchor = torch.zeros_like(self._needs_anchor)
-        lim = self._asset.data.soft_joint_pos_limits[:, self._joint_ids]
-        delta = gain * self._raw_actions * self._scale
-        self._int_target = torch.clamp(self._int_target + delta, lim[..., 0], lim[..., 1])
-        self._processed_actions = self._int_target
-        if self.cfg.clip is not None:
-            self._processed_actions = torch.clamp(
-                self._processed_actions, min=self._clip[:, :, 0], max=self._clip[:, :, 1]
-            )
-
+            q,g=[x[idx] for x in self.request]
+        full=self.hold[idx].scatter(1,self.ids[idx],q)
+        self.target[idx]=full
+        self._asset.write_joint_state_to_sim(full,torch.zeros_like(full),env_ids=idx)
+        self._asset.set_joint_position_target(full,env_ids=idx)
+        self.q[idx]=q
+        self.dq[idx]=0
+        pose=self.fk(self.q)[idx]
+        self.pose[idx]=pose
+        self.reset_rows(idx,q,g,pose)
+        self.phi[idx]=-self.rho[idx].clamp(max=50)
+        self.shaping[idx]=0
+        self.fresh[idx]=True
+        self.stamp=self._env.common_step_counter
+        self.goal_world[idx]=compose(self._asset.data.body_link_pose_w[self.rows[idx],self.base[idx]],g)
+    def measure(self):
+        step=self._env.common_step_counter
+        if self.stamp==step:return
+        self.read()
+        self.advance(self.pose)
+        new=-self.rho.clamp(max=50)
+        self.shaping=.99*new-self.phi
+        self.phi=new
+        self.fresh.zero_()
+        self.stamp=step
+    def process_actions(self,actions):
+        self.target.scatter_(1,self.ids,self.integrate(actions))
+        self.diag[:,0]+=self.sat.float().mean(1)
+        self.diag[:,1]+=self.hit.float().mean(1)
+    def apply_actions(self):
+        self._asset.set_joint_position_target(self.target)
+        self.ff.apply()
+        self.count+=1
+    def monitor(self):
+        a=self._asset.data
+        delta=(a.joint_pos-self.hold).abs()
+        v=a.joint_vel.gather(1,self.ids).abs()
+        active=a.joint_pos.gather(1,self.ids)
+        over=torch.maximum(self.limits[:,:,0]-active,active-self.limits[:,:,1]).amax(1)
+        values=torch.cat((v,delta.gather(1,self.passive).amax(1,True),
+                          delta[:,self.fingers].amax(1,True),over[:,None]),1)
+        self.diag[:,2:]=torch.maximum(self.diag[:,2:],values)
 
 @configclass
-class AccumulatedJointReferenceActionCfg(JointPositionActionCfg):
-    class_type: type = AccumulatedJointReferenceAction
-    command_name: str = "ee_pose"
-    ee_body_name: str = "openarm_hand"
-    g_min: float = 0.1           # minimum gain
-    d_lo: float = 0.0005         # position ramp (m)
-    d_hi: float = 0.00931
-    ori_lo_deg: float = 0.415    # orientation ramp (deg)
-    ori_hi_deg: float = 2.328
+class ArmCfg(ActionTermCfg):
+    class_type=Arm
+    asset_name: str='robot'
+
