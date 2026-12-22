@@ -1,0 +1,9 @@
+refs/
+data/
+artifacts/
+logs/
+__pycache__/
+runs/
+*.log
+*.pyc
+outputs/
