@@ -1,4 +1,13 @@
 # PolicyIK · UR5 + Wuji
+
+## 高尔夫球抓取与四球实验
+
+- [P4 配对实验与 Task 27 全局实测](p4/REPORT.md) · [P3 与四球高尔夫抓取对照](p4/golf_grasp_comparison.md)
+- [P3 手臂服务与手型](p3/service.py) · [P4 闭环控制](p4/control.py) · [进场规划](p4/planner.py) · [闭合判断](p4/gate.py) · [Bench 四球控制器](https://github.com/mao455/bench/tree/main/research/work/golf27/B/rep1/mesh_cartesian_v2)
+
+公开源码包含 P1、P2 中用到的运动学、保护和 RGB 定位模块。运行 P3、P4 需要本地准备机器人资产、标定、相机参数和权重。报告中的离线复核还需要归档记录。
+
+## 共享到位控制器
 在仓库根目录运行以下命令。查看[实验报告](artifacts/report.md)和[左右臂推理示例](artifacts/examples.sh)。公开仓库仅提供项目代码、配置、许可证和文档。训练池、机器人资产、模型权重、原始轨迹、日志、图表和视频需要在本地准备或生成。
 
 使用 ../bench/.envs/sim/bin/python 只读复用 Python 3.11.15、Torch 2.7 cu128、Isaac Sim 5.1.0、Isaac Lab v2.3.2 (37ddf626871758333d6ed89cf64ad702aef127d0)、rl_games 1.6.1。版本见 requirements.txt，环境入口可设置 IK_PY。py 追加 ../bench/data/IsaacLab/source 的 RL 等模块。IK_ASSET 默认 ../bench/data/dex2bench_dataset/Robots_p/ur5+wuji。资产哈希见 data/assets.sha256。硬件见 logs/gpu.txt。
